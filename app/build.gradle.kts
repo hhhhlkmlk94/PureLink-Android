@@ -19,8 +19,9 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        // Keep only English and Arabic resources to drastically reduce APK/AAB size
-        androidResources.localeFilters += listOf("en", "ar")
+        // Keep English, Arabic and Simplified Chinese resources.
+        androidResources.localeFilters += listOf("en", "ar", "zh-rCN")
+        ndk { abiFilters += "arm64-v8a" }
     }
 
     signingConfigs {
