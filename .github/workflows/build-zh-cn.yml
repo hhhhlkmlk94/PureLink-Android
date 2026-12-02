@@ -1,0 +1,123 @@
+name: Build PureLink zh-CN (arm64-v8a)
+
+on:
+  push:
+    branches: [zh-cn]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Validate Chinese localization and placeholders
+        run: |
+          python3 - <<'PY'
+          import re
+          import xml.etree.ElementTree as ET
+          source = ET.parse('app/src/main/res/values/strings.xml').getroot()
+          target = ET.parse('app/src/main/res/values-zh-rCN/strings.xml').getroot()
+          src = {item.attrib['name']: ''.join(item.itertext()) for item in source if item.tag == 'string' and item.attrib.get('translatable', 'true') != 'false'}
+          dst = {item.attrib['name']: ''.join(item.itertext()) for item in target if item.tag == 'string'}
+          assert set(src) == set(dst), f"Missing={sorted(set(src)-set(dst))}; extra={sorted(set(dst)-set(src))}"
+          pattern = re.compile(r'%(?:[0-9]+\$)?[-#+0,(]*(?:\d+)?(?:\.\d+)?[sdfoxXeEgGcCbBhHaAtT%]')
+          for key, value in src.items():
+              assert sorted(pattern.findall(value)) == sorted(pattern.findall(dst[key])), f'Placeholder mismatch: {key}'
+          print(f'Validated {len(dst)} Chinese strings and formatting placeholders.')
+          PY
+
+      - name: Run code checks and unit tests
+        run: |
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest lintDebug --no-daemon
+
+      - name: Verify signing secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!name:-}" ]; then echo "::error::Missing secret $name"; exit 1; fi
+          done
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          keytool -list -keystore "$RUNNER_TEMP/release.jks" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
+          cat > signing.properties <<PROPS
+          storeFile=$RUNNER_TEMP/release.jks
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          PROPS
+
+      - name: Build arm64-v8a Release APK
+        run: ./gradlew assembleRelease -PreactNativeArchitectures=arm64-v8a --no-daemon
+
+      - name: Verify APK signature, certificate and ABI
+        id: apk
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mapfile -t apks < <(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk')
+          [ "${#apks[@]}" -eq 1 ] || { echo "::error::Expected one APK, found ${#apks[@]}"; exit 1; }
+          mkdir -p dist
+          apk="dist/PureLink-zh-CN-v${GITHUB_SHA::7}-arm64-v8a.apk"
+          cp "${apks[0]}" "$apk"
+          signer=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
+          "$signer" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/apk-certs.txt"
+          keytool -list -v -keystore "$RUNNER_TEMP/release.jks" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > "$RUNNER_TEMP/key-certs.txt"
+          expected=$(sed -n -E 's/.*SHA256: //p' "$RUNNER_TEMP/key-certs.txt" | head -1 | tr '[:lower:]' '[:upper:]' | tr -d ':[:space:]')
+          actual=$(sed -n 's/.*SHA-256 digest: //p' "$RUNNER_TEMP/apk-certs.txt" | head -1 | tr '[:lower:]' '[:upper:]' | tr -d ':[:space:]')
+          [ -n "$expected" ] && [ "$expected" = "$actual" ] || { echo '::error::APK certificate does not match configured keystore'; exit 1; }
+          python3 - "$apk" <<'PYZIP'
+          import sys, zipfile
+          apk = zipfile.ZipFile(sys.argv[1])
+          libs = [name for name in apk.namelist() if name.startswith("lib/") and name.endswith(".so")]
+          unexpected = [name for name in libs if not name.startswith("lib/arm64-v8a/")]
+          if unexpected:
+              raise SystemExit(f"Unexpected non-arm64 native libraries: {unexpected}")
+          print(f"Verified native libraries: {libs or 'none'}")
+          PYZIP
+          sha256sum "$apk"
+          echo "path=$apk" >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$apk")" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/.*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -1)
+          tag="v${version}-zh-cn-${GITHUB_SHA::7}"
+          sha=$(sha256sum '${{ steps.apk.outputs.path }}' | awk '{print $1}')
+          cat > "$RUNNER_TEMP/release-notes.md" <<NOTES
+          简体中文版 Release，仅包含 arm64-v8a。
+
+          - CI：单元测试、Lint 与中文资源占位符检查通过
+          - 签名：apksigner 校验通过且证书指纹匹配
+          - SHA-256：`${sha}`
+          NOTES
+          gh release create "$tag" '${{ steps.apk.outputs.path }}' --verify-tag \
+            --title "PureLink v${version} 简体中文版（arm64-v8a）" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
