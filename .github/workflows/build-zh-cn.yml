@@ -23,9 +23,6 @@ jobs:
           java-version: '21'
           cache: gradle
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Validate Chinese localization and placeholders
         run: |
           python3 - <<'PY'
