@@ -58,10 +58,10 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
           keytool -list -keystore "$RUNNER_TEMP/release.jks" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null
           cat > signing.properties <<PROPS
-          storeFile=$RUNNER_TEMP/release.jks
-          storePassword=$KEYSTORE_PASSWORD
-          keyAlias=$KEY_ALIAS
-          keyPassword=$KEY_PASSWORD
+          release.store.file=$RUNNER_TEMP/release.jks
+          release.store.password=$KEYSTORE_PASSWORD
+          release.key.alias=$KEY_ALIAS
+          release.key.password=$KEY_PASSWORD
           PROPS
 
       - name: Build arm64-v8a Release APK
